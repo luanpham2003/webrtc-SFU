@@ -1,6 +1,6 @@
-# build artifacts
-sfu
-dispatch-server
+# build artifacts (anchored to repo root so they don't match source dirs)
+/sfu
+/dispatch-server
 *.exe
 
 # python
