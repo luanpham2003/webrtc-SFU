@@ -74,7 +74,11 @@ class Signal:
 class DispatchClient(Signal):
     """Auth + floor-control client for cmd/dispatch-server."""
 
-    TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".dispatch_token")
+    TOKEN_DIR = os.path.expanduser("~")
+
+    def _token_path(self, username):
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in username)
+        return os.path.join(self.TOKEN_DIR, f".dispatch_token_{safe}")
 
     def __init__(self, url: str) -> None:
         super().__init__(url)
@@ -120,7 +124,7 @@ class DispatchClient(Signal):
         # try saved token first for convenience
         token = None
         try:
-            with open(self.TOKEN_FILE, "r", encoding="utf-8") as fh:
+            with open(self._token_path(username), "r", encoding="utf-8") as fh:
                 token = fh.read().strip() or None
         except OSError:
             pass
@@ -142,7 +146,7 @@ class DispatchClient(Signal):
         self.token = resp.get("token")
         if self.token:
             try:
-                with open(self.TOKEN_FILE, "w", encoding="utf-8") as fh:
+                with open(self._token_path(username), "w", encoding="utf-8") as fh:
                     fh.write(self.token)
             except OSError:
                 pass

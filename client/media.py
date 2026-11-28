@@ -8,6 +8,7 @@ sounddevice/WASAPI).
 from __future__ import annotations
 
 import asyncio
+import time
 import collections
 import fractions
 import threading
@@ -73,6 +74,33 @@ def mix_chunks(chunks: list[np.ndarray]) -> np.ndarray:
 
 class _MicStopped(Exception):
     pass
+
+
+import wave as _wave  # noqa: E402
+
+
+class WavSink:
+    """Appends int16 mono chunks into a WAV file (headless RX recorder)."""
+
+    def __init__(self, path: str) -> None:
+        self._wf = _wave.open(path, "wb")
+        self._wf.setnchannels(1)
+        self._wf.setsampwidth(2)
+        self._wf.setframerate(RATE)
+        self._closed = False
+
+    def push(self, chunk: np.ndarray) -> None:
+        if self._closed:
+            return
+        data = np.ascontiguousarray(chunk, dtype=np.int16)[:CHUNK]
+        if len(data) < CHUNK:
+            data = np.concatenate([data, np.zeros(CHUNK - len(data), np.int16)])
+        self._wf.writeframes(data.tobytes())
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._wf.close()
 
 
 # ---------------------------------------------------------------------------
@@ -203,3 +231,74 @@ class Mixer:
             mixed = mix_chunks(picked)
             n = min(len(mixed), frames)
             outdata[:n, 0] = mixed[:n]
+
+
+# ---------------------------------------------------------------------------
+# File-based sender + helpers for headless bots (no audio devices needed)
+# ---------------------------------------------------------------------------
+
+def _decode_wav_mono(path: str) -> list[np.ndarray]:
+    """Decode any audio file into a list of fixed-size int16 mono chunks."""
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=RATE)
+    buf = np.zeros(0, dtype=np.int16)
+    out: list[np.ndarray] = []
+    for frame in av.open(path).decode(audio=0):
+        for rf in resampler.resample(frame):
+            data = np.asarray(rf.to_ndarray()).reshape(-1).astype(np.int16)
+            buf = np.concatenate([buf, data])
+            n_complete = len(buf) // CHUNK * CHUNK
+            if n_complete:
+                out.extend(buf[:n_complete].reshape(-1, CHUNK))
+                buf = buf[n_complete:]
+    if len(buf):  # pad trailing partial chunk
+        padded = np.zeros(CHUNK, dtype=np.int16)
+        padded[:len(buf)] = buf
+        out.append(padded)
+    return out or [np.zeros(CHUNK, dtype=np.int16)]
+
+
+class PcmLoopTrack(MediaStreamTrack):
+    """Sends a looping WAV/audio file instead of the microphone.
+
+    Duck-types MicTrack (`.gate`, `.start()`, `.stop()`) so FloorController
+    drives it identically. Used by headless bots (--send-wav).
+    """
+
+    kind = "audio"
+
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self.gate = False
+        self._chunks = _decode_wav_mono(path)
+        self._i = 0
+        self._t0: float | None = None
+        self._stopped = False
+
+    def start(self) -> None:      # parity with MicTrack; nothing to open
+        pass
+
+    def stop(self) -> None:
+        self._stopped = True
+        super().stop()
+
+    async def recv(self) -> av.AudioFrame:
+        while not self.gate and not self._stopped:
+            await asyncio.sleep(0.02)      # paused (PTT released): send nothing
+        if self._stopped:
+            raise _MicStopped()
+
+        now = time.monotonic()
+        if self._t0 is None:
+            self._t0 = now
+        step = CHUNK / RATE
+        delay = self._t0 + (self._i + 1) * step - now
+        if delay < -step * 10:             # re-gated after long pause: rebaseline
+            self._t0 = now - self._i * step
+            delay = 0.0
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        chunk = self._chunks[self._i % len(self._chunks)]
+        frame = build_audio_frame(chunk, pts=self._i * CHUNK)
+        self._i += 1
+        return frame

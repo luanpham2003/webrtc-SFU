@@ -223,7 +223,9 @@ type Participant struct {
 	inbound  []inboundEntry             // media published BY this participant
 	outbound map[string][]outboundEntry // publisherID -> tracks we forward
 
-	negoMu   sync.Mutex // one server-initiated negotiation at a time
+	offering    bool       // a negotiate() pass is running (guarded by mu)
+offerDirty  bool       // another negotiation was requested meanwhile
+negoMu      sync.Mutex // serializes handleOffer vs doNegotiate
 	answerCh chan *webrtc.SessionDescription
 
 	pendingCandidates []*webrtc.ICECandidateInit // arrived before remote SDP
@@ -407,9 +409,41 @@ func (p *Participant) handleOffer(sdp *webrtc.SessionDescription) {
 	p.send(Message{Event: "answer", SDP: p.pc.LocalDescription()})
 }
 
-// negotiate is a server-initiated renegotiation (a track was added to or
-// removed from this participant's PeerConnection).
+// negotiate serializes and coalesces server-initiated negotiations.
+//
+// Concurrent callers don't queue blindly: if a negotiation is already in
+// flight, they just mark it dirty; the owner retries once after finishing,
+// picking up all changes accumulated meanwhile. This avoids stacking
+// multiple CreateOffer/SetLocal cycles behind a slow consumer.
 func (p *Participant) negotiate() {
+	p.mu.Lock()
+	if p.offering { // negotiation already running: request a follow-up pass
+		p.offerDirty = true
+		p.mu.Unlock()
+		return
+	}
+	p.offering = true
+	p.mu.Unlock()
+
+	for {
+		p.doNegotiate()
+
+		p.mu.Lock()
+		dirty := p.offerDirty
+		p.offerDirty = false
+		if !dirty || p.closed {
+			p.offering = false
+			p.mu.Unlock()
+			return
+		}
+		p.mu.Unlock() // changes arrived while negotiating: run another pass
+	}
+}
+
+// doNegotiate performs one offer/answer round (serialized with handleOffer
+// through negoMu). On timeout the signalling state is rolled back to stable
+// so later rounds are not poisoned by a stale have-local-offer.
+func (p *Participant) doNegotiate() {
 	p.negoMu.Lock()
 	defer p.negoMu.Unlock()
 	if p.closed {
@@ -443,6 +477,14 @@ func (p *Participant) negotiate() {
 		p.flushCandidates()
 	case <-time.After(10 * time.Second):
 		log.Printf("room %s: %s: renegotiation timed out", p.room.id, p.id)
+		// Leave have-local-offer so later rounds aren't poisoned by a
+		// stale pending offer: re-applying the current remote description
+		// performs an implicit rollback to stable (per JSEP).
+		if cur := p.pc.RemoteDescription(); cur != nil && cur.SDP != "" {
+			if err := p.pc.SetRemoteDescription(*cur); err != nil {
+				log.Printf("room %s: %s: rollback failed: %v", p.room.id, p.id, err)
+			}
+		}
 	}
 
 	p.mu.Lock()

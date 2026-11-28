@@ -19,7 +19,7 @@ import sys
 import numpy as np
 from aiortc import RTCPeerConnection, RTCSessionDescription
 
-from .media import CHUNK, MicTrack, Mixer, decode_to_mono
+from .media import CHUNK, MicTrack, Mixer, PcmLoopTrack, decode_to_mono
 from .signaling import DispatchClient, Signal
 
 
@@ -27,10 +27,19 @@ def log(msg: str) -> None:
     print(f"[ptt] {msg}", flush=True)
 
 
-async def gather_ice(pc) -> None:
-    """aiortc equivalent of waiting for ICE gathering to complete."""
-    while pc.iceGatheringState != "complete":
-        await asyncio.sleep(0.05)
+async def gather_ice(pc, timeout: float = 3.0) -> None:
+    """Wait for ICE gathering to complete, bounded by `timeout`.
+
+    On a PC with zero media sections (listen-only), gathering can stay in
+    "new" forever; the bound prevents hanging the join flow there.
+    """
+    async def _wait():
+        while pc.iceGatheringState != "complete":
+            await asyncio.sleep(0.05)
+    try:
+        await asyncio.wait_for(_wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        log("WARNING: ICE gathering incomplete at timeout - proceeding")
 
 
 def as_ice_candidate(cand: dict):
@@ -50,7 +59,8 @@ def as_ice_candidate(cand: dict):
 class SfuSession:
     """Owns the PeerConnection and SFU signaling for one group."""
 
-    def __init__(self, url: str, room: str, mic: MicTrack, mixer: Mixer) -> None:
+    def __init__(self, url: str, room: str, mic, mixer: Mixer | None,
+                 rx_record_dir: str | None = None) -> None:
         self.room = room
         self.mic = mic
         self.mixer = mixer
@@ -59,6 +69,8 @@ class SfuSession:
         self._answer_fut: asyncio.Future | None = None
         self._src_counter = 0
         self._pending_candidates: list[dict] = []
+        self.rx_record_dir = rx_record_dir
+        self.sinks = {}
 
     async def run(self) -> dict:
         """Connect, join the room, negotiate; returns the joined message."""
@@ -66,6 +78,8 @@ class SfuSession:
 
         async def on_event(msg: dict) -> None:
             evt = msg.get("event")
+            if os.environ.get("PTT_DEBUG"):
+                log(f"SFU <- {evt}")
             if evt == "joined" and not joined.done():
                 joined.set_result(msg)
             elif evt == "answer" and self._answer_fut and not self._answer_fut.done():
@@ -83,7 +97,8 @@ class SfuSession:
 
         self.sig.on_event = on_event
         await self.sig.connect()
-        await self.sig.send(event="join", room=self.room)
+        await self.sig.send(event="join", room=self.room,
+                            mode=("listen" if self.listen_only else None))
         info = await asyncio.wait_for(joined, timeout=5)
         log(f"SFU: joined room '{info['room']}' as {info['id']}")
 
@@ -93,7 +108,15 @@ class SfuSession:
         async def on_track(track) -> None:  # noqa: ANN001
             self._src_counter += 1
             src_id = f"peer{self._src_counter}"
-            self.mixer.add_source(src_id)
+            if self.rx_record_dir:
+                import os
+                os.makedirs(self.rx_record_dir, exist_ok=True)
+                from .media import WavSink
+                self.sinks[src_id] = WavSink(os.path.join(
+                    self.rx_record_dir, f"received-{src_id}.wav"))
+                log(f"RX: recording to received-{src_id}.wav")
+            elif self.mixer is not None:
+                self.mixer.add_source(src_id)
             log(f"RX: receiving audio ({src_id})")
             asyncio.create_task(self._pump(track, src_id))
 
@@ -102,6 +125,14 @@ class SfuSession:
             if self.pc:
                 log(f"SFU peer connection: {self.pc.connectionState}")
 
+        if self.listen_only:
+            # Pure receiver: no offer/answer of our own. The server pushes
+            # media via its own renegotiation offers when a talker appears.
+            self._pending_candidates.clear()
+            log("SFU: listen-only mode (no offer sent)")
+            return info
+
+        publish = True
         self.pc.addTrack(self.mic)
 
         offer = await self.pc.createOffer()
@@ -120,6 +151,7 @@ class SfuSession:
         return info
 
     async def _pump(self, track, src_id: str) -> None:  # noqa: ANN001
+        sink = self.sinks.get(src_id)
         try:
             while True:
                 frame = await track.recv()
@@ -127,12 +159,14 @@ class SfuSession:
                 if mono is None:
                     continue
                 n = len(mono)
-                if n == CHUNK:
-                    self.mixer.push(src_id, mono)
-                else:  # odd-sized chunk from decoder; pad/truncate to CHUNK
-                    buf = np.zeros(CHUNK, dtype=np.int16)
-                    buf[: min(n, CHUNK)] = mono[:CHUNK]
-                    self.mixer.push(src_id, buf)
+                out = mono if n == CHUNK else None
+                if out is None:  # odd-sized chunk; pad/truncate to CHUNK
+                    out = np.zeros(CHUNK, dtype=np.int16)
+                    out[: min(n, CHUNK)] = mono[:CHUNK]
+                if sink is not None:
+                    sink.push(out)
+                elif self.mixer is not None:
+                    self.mixer.push(src_id, out)
         except Exception:
             pass
         finally:
@@ -153,6 +187,12 @@ class SfuSession:
                             sdp={"type": local.type, "sdp": local.sdp})
 
     async def close(self) -> None:
+        for sink in list(self.sinks.values()):
+            try:
+                sink.close()
+            except Exception:
+                pass
+        self.sinks.clear()
         if self.pc:
             await self.pc.close()
         await self.sig.close()
@@ -194,7 +234,7 @@ class FloorController:
         if granted_by_server or self.fallback_mode:
             self.holding = True
             self.mic.gate = True
-            mode = "server" if granted_by_server else "local fallback"
+            mode = "local fallback" if self.fallback_mode else "server"
             log(f"PTT START ({mode}) -- speak now")
             return True
         return False
@@ -236,10 +276,23 @@ async def amain() -> int:
     ap.add_argument("--group", default="lobby")
     ap.add_argument("--no-dispatch", action="store_true",
                     help="skip the dispatch server (pure SFU test)")
+    ap.add_argument("--send-wav", metavar="FILE",
+                    help="loop this file instead of the microphone "
+                         "(headless bot mode; no audio device needed)")
+    ap.add_argument("--rx-record-dir", metavar="DIR",
+                    help="write each received peer track to DIR/received-N.wav")
+    ap.add_argument("--always-talk", action="store_true",
+                    help="bot mode: hold the floor from startup (no keypress)")
+    ap.add_argument("--listen-only", action="store_true",
+                    help="do not publish any track (pure receiver)")
     args = ap.parse_args()
 
-    mic = MicTrack()
-    mixer = Mixer()
+    if args.send_wav:
+        mic = PcmLoopTrack(args.send_wav)
+        log(f"bot mode: sending {args.send_wav}")
+    else:
+        mic = MicTrack()
+    mixer = None if args.rx_record_dir else Mixer()
 
     dispatch: DispatchClient | None = None
     if not args.no_dispatch:
@@ -252,16 +305,23 @@ async def amain() -> int:
             log(f"dispatch: unavailable ({exc}) -- continuing without floor server")
             dispatch = None
 
-    sfu = SfuSession(args.sfu_url, args.group, mic, mixer)
+    sfu = SfuSession(args.sfu_url, args.group, mic, mixer,
+                     rx_record_dir=args.rx_record_dir)
+    sfu.listen_only = args.listen_only
     floorctl: FloorController | None = None
     stop_evt = asyncio.Event()
     kb_task: asyncio.Task | None = None
     try:
+        mic.start()
         await sfu.run()
         floorctl = FloorController(dispatch, args.group, mic)
         kb_task = asyncio.ensure_future(keyboard_loop(floorctl, stop_evt))
         print("[ptt] ready. Commands: t<Enter> talk/stop, q<Enter> quit",
               flush=True)
+        if args.always_talk:
+            granted = await floorctl.request()
+            if not granted:
+                log("WARNING: could not take the floor (--always-talk)")
         await stop_evt.wait()
     finally:
         if kb_task:
