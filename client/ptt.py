@@ -33,6 +33,20 @@ async def gather_ice(pc) -> None:
         await asyncio.sleep(0.05)
 
 
+def as_ice_candidate(cand: dict):
+    """Server JSON candidate -> aiortc RTCIceCandidate.
+
+    Browsers accept plain objects; aiortc needs a parsed RTCIceCandidate,
+    built from the SDP candidate attribute + mid/line index.
+    """
+    from aiortc.sdp import candidate_from_sdp
+
+    c = candidate_from_sdp(cand.get("candidate", ""))
+    c.sdpMid = cand.get("sdpMid")
+    c.sdpMLineIndex = cand.get("sdpMLineIndex")
+    return c
+
+
 class SfuSession:
     """Owns the PeerConnection and SFU signaling for one group."""
 
@@ -65,7 +79,7 @@ class SfuSession:
                 if self.pc is None or self.pc.remoteDescription is None:
                     self._pending_candidates.append(cand)
                 else:
-                    await self.pc.addIceCandidate(cand)
+                    await self.pc.addIceCandidate(as_ice_candidate(cand))
 
         self.sig.on_event = on_event
         await self.sig.connect()
@@ -100,7 +114,7 @@ class SfuSession:
         answer = await asyncio.wait_for(self._answer_fut, timeout=10)
         await self.pc.setRemoteDescription(answer)
         for cand in list(self._pending_candidates):
-            await self.pc.addIceCandidate(cand)
+            await self.pc.addIceCandidate(as_ice_candidate(cand))
         self._pending_candidates.clear()
         log("SFU: negotiation complete -- listening now")
         return info
@@ -129,7 +143,7 @@ class SfuSession:
         await self.pc.setRemoteDescription(RTCSessionDescription(**{
             "sdp": sdp["sdp"], "type": sdp["type"]}))
         for cand in list(self._pending_candidates):
-            await self.pc.addIceCandidate(cand)
+            await self.pc.addIceCandidate(as_ice_candidate(cand))
         self._pending_candidates.clear()
         answer = await self.pc.createAnswer()
         await self.pc.setLocalDescription(answer)
