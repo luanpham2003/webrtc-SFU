@@ -1,0 +1,20 @@
+{
+  "dispatch1": {
+    "username": "dispatch1",
+    "password_hash": "$2a$10$LcQQrQXt5dgwm45YowSmFehJjkBlwqkPbr0kL9tZZkxpgdzkSdPLC",
+    "role": "dispatcher",
+    "display_name": "Dispatcher One"
+  },
+  "unit1": {
+    "username": "unit1",
+    "password_hash": "$2a$10$yos2yrlsW2LcxNseKOTLeuOu97dP8TOM256FiR5UMfbPvRzwNN2mq",
+    "role": "member",
+    "display_name": "Patrol Unit 1"
+  },
+  "unit2": {
+    "username": "unit2",
+    "password_hash": "$2a$10$ZUepvV.1SVdveqDKSg9fpOSdISfa6yM2.wRWG4H2VdywOPbO/cj8e",
+    "role": "member",
+    "display_name": "Patrol Unit 2"
+  }
+}

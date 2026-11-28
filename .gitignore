@@ -1,0 +1,16 @@
+# build artifacts
+sfu
+dispatch-server
+*.exe
+
+# python
+.venv/
+__pycache__/
+*.pyc
+
+# secrets
+.env
+
+# editors
+.vscode/
+.idea/

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pion SFU Demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #111; color: #eee; }
+    #controls { padding: 12px; display: flex; gap: 8px; align-items: center; background: #1c1c1c; }
+    #controls input { padding: 6px 10px; border-radius: 4px; border: 1px solid #444; background: #2a2a2a; color: #eee; }
+    #controls button { padding: 6px 14px; border-radius: 4px; border: none; background: #3b82f6; color: white; cursor: pointer; }
+    #controls button:disabled { background: #555; cursor: default; }
+    #status { font-size: 14px; color: #9ca3af; }
+    #videos { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 8px; padding: 8px; }
+    video { width: 100%; background: #000; border-radius: 6px; aspect-ratio: 4 / 3; object-fit: cover; }
+  </style>
+</head>
+<body>
+  <div id="controls">
+    <input id="room" placeholder="room name" value="lobby" />
+    <button id="joinBtn" onclick="join()">Join</button>
+    <span id="status">Not connected</span>
+  </div>
+  <div id="videos"></div>
+  <script src="app.js"></script>
+</body>
+</html>
