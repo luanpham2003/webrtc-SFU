@@ -14,3 +14,5 @@ __pycache__/
 # editors
 .vscode/
 .idea/
+# saved client tokens
+.dispatch_token

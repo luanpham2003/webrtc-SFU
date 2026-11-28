@@ -1,0 +1,4 @@
+aiortc>=1.9
+sounddevice>=0.5
+numpy>=1.26
+websockets>=12
